@@ -49,9 +49,7 @@ HTTP refuses process-wide personal keys. Local stdio may use
 
 The released image contains the common binary and CA certificates, without any
 application configuration: `ghcr.io/fssrepository/myscoutee-mcp:1.5.0` (Linux amd64).
-The [v1.5.0 release](https://github.com/fssrepository/myscoutee-mcp/releases/tag/v1.5.0)
-records its immutable digest and source commit. Git tags `vX.Y.Z` run the Go race
-tests before publishing the image and GitHub Release.
+[GHCR 1.5.0](https://github.com/users/fssrepository/packages/container/myscoutee-mcp/1439817424) pins the image digest. Git tags `vX.Y.Z` trigger the Go race tests and image publication.
 
 ```sh
 docker run --rm --read-only \
