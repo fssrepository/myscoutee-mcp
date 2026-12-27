@@ -13,45 +13,57 @@ import (
 	"time"
 )
 
+var exitProcess = os.Exit
+
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], (*mcp.Server).Run, (*http.Server).ListenAndServe)
+	cancel()
+	exitProcess(code)
+}
+
+func run(ctx context.Context, args []string, stdio func(*mcp.Server, context.Context, mcp.Transport) error, listen func(*http.Server) error) int {
+	if len(args) == 1 && args[0] == "healthcheck" {
 		probe := &http.Client{Timeout: 2 * time.Second}
 		response, err := probe.Get("http://127.0.0.1:8080/healthz")
 		if err != nil {
-			os.Exit(1)
+			return 1
 		}
 		defer response.Body.Close()
 		if response.StatusCode != http.StatusOK {
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 	config, err := server.LoadConfig(os.Getenv("MCP_CONFIG_DIR"))
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return 1
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 	client, err := api.NewClient(os.Getenv("MYSCOUTEE_API_BASE_URL"), os.Getenv("MYSCOUTEE_API_TOKEN"), os.Getenv("MYSCOUTEE_CLIENT_ID"))
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return 1
 	}
 	if publicBase := os.Getenv("MYSCOUTEE_PUBLIC_API_BASE_URL"); publicBase != "" {
 		public, err := api.NewClient(publicBase, "", "")
 		if err != nil {
-			log.Fatal(err)
+			log.Print(err)
+			return 1
 		}
 		client.PublicBase = public.Base
 	}
 	switch os.Getenv("MYSCOUTEE_MCP_TRANSPORT") {
 	case "", "stdio":
-		if err = server.New(client, client.Token != "", config).Run(ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
-			log.Fatal("MCP transport failed")
+		if err = stdio(server.New(client, client.Token != "", config), ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
+			log.Print("MCP transport failed")
+			return 1
 		}
 	case "http":
 		handler, err := server.PublicHandler(client, config)
 		if err != nil {
-			log.Fatal(err)
+			log.Print(err)
+			return 1
 		}
 		addr := os.Getenv("MYSCOUTEE_MCP_LISTEN")
 		if addr == "" {
@@ -64,10 +76,13 @@ func main() {
 			defer stop()
 			_ = httpServer.Shutdown(shutdown)
 		}()
-		if err = httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatal("MCP HTTP transport failed")
+		if err = listen(httpServer); err != nil && err != http.ErrServerClosed {
+			log.Print("MCP HTTP transport failed")
+			return 1
 		}
 	default:
-		log.Fatal("MYSCOUTEE_MCP_TRANSPORT must be stdio or http")
+		log.Print("MYSCOUTEE_MCP_TRANSPORT must be stdio or http")
+		return 1
 	}
+	return 0
 }

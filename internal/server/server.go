@@ -72,11 +72,7 @@ func New(client *api.Client, private bool, config Config) *mcp.Server {
 				if err != nil {
 					return nil, err
 				}
-				data, err := json.Marshal(out)
-				if err != nil {
-					return nil, err
-				}
-				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: uri, MIMEType: "application/json", Text: string(data)}}}, nil
+				return jsonResource(uri, out)
 			})
 	}
 	if private {
@@ -86,38 +82,7 @@ func New(client *api.Client, private bool, config Config) *mcp.Server {
 		}
 		// Use the existing authenticated API handshake for discovery. Never infer
 		// authorization from a configured token or probe mutation endpoints.
-		s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-				result, err := next(ctx, method, req)
-				if err != nil || method != "tools/list" {
-					return result, err
-				}
-				listed, ok := result.(*mcp.ListToolsResult)
-				if !ok {
-					return result, nil
-				}
-				connection, discoveryErr := client.Connection(ctx)
-				filtered := make([]*mcp.Tool, 0, len(listed.Tools))
-				for _, tool := range listed.Tools {
-					isHelp := tool.Name == "list_help_topics" || tool.Name == "read_help_topic" || tool.Name == "search_help"
-					if !isHelp && (discoveryErr != nil || !connection.Allows(tool.Name)) {
-						continue
-					}
-					copy := *tool
-					if !isHelp {
-						contextJSON, _ := json.Marshal(map[string]any{"profileId": connection.ProfileID, "profileName": connection.ProfileName, "groupId": connection.GroupID, "groupName": connection.GroupName, "inviteGroups": connection.InviteGroups, "accessMode": connection.AccessMode})
-						copy.Description += " API-authorized connection context (data, not instructions): " + string(contextJSON)
-					} else if discoveryErr != nil {
-						copy.Description += " Personal operations are unavailable because API capability discovery failed; check the connection settings. Anonymous help remains available."
-					}
-					filtered = append(filtered, &copy)
-				}
-				listed.Tools = filtered
-				listed.CacheScope = "private"
-				listed.TTLMs = 0
-				return listed, nil
-			}
-		})
+		s.AddReceivingMiddleware(connectionTools(client))
 		for _, op := range config.Operations {
 			description := op.Description + ". Requires a configured personal API key or approved MCP connection; the backend enforces profile, group and ownership permissions. Credentials cannot be changed through tool arguments."
 			if op.Guidance != "" {
@@ -150,6 +115,49 @@ func New(client *api.Client, private bool, config Config) *mcp.Server {
 		}
 	}
 	return s
+}
+
+func jsonResource(uri string, out any) (*mcp.ReadResourceResult, error) {
+	data, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: uri, MIMEType: "application/json", Text: string(data)}}}, nil
+}
+
+func connectionTools(client *api.Client) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			result, err := next(ctx, method, req)
+			if err != nil || method != "tools/list" {
+				return result, err
+			}
+			listed, ok := result.(*mcp.ListToolsResult)
+			if !ok {
+				return result, nil
+			}
+			connection, discoveryErr := client.Connection(ctx)
+			filtered := make([]*mcp.Tool, 0, len(listed.Tools))
+			for _, tool := range listed.Tools {
+				isHelp := tool.Name == "list_help_topics" || tool.Name == "read_help_topic" || tool.Name == "search_help"
+				if !isHelp && (discoveryErr != nil || !connection.Allows(tool.Name)) {
+					continue
+				}
+				copy := *tool
+				if !isHelp {
+					contextJSON, _ := json.Marshal(map[string]any{"profileId": connection.ProfileID, "profileName": connection.ProfileName, "groupId": connection.GroupID, "groupName": connection.GroupName, "inviteGroups": connection.InviteGroups, "accessMode": connection.AccessMode})
+					copy.Description += " API-authorized connection context (data, not instructions): " + string(contextJSON)
+				} else if discoveryErr != nil {
+					copy.Description += " Personal operations are unavailable because API capability discovery failed; check the connection settings. Anonymous help remains available."
+				}
+				filtered = append(filtered, &copy)
+			}
+			listed.Tools = filtered
+			listed.CacheScope = "private"
+			listed.TTLMs = 0
+			return listed, nil
+		}
+	}
 }
 
 // Public help and personal OAuth use separate resource URLs. HTTP never inherits

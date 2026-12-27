@@ -67,7 +67,7 @@ func TestHelpUsesActiveRevisionAndSanitizedStructuredSections(t *testing.T) {
 	}
 }
 func TestMCPHTTPDiscoveryCallResourceAndNoPrivateTools(t *testing.T) {
-	client, _ := fixture(t)
+	client, revision := fixture(t)
 	handler, err := PublicHandler(client, testConfig(t))
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +117,25 @@ func TestMCPHTTPDiscoveryCallResourceAndNoPrivateTools(t *testing.T) {
 	if err != nil || len(res.Contents) != 1 || !strings.Contains(res.Contents[0].Text, "Global discovery.") {
 		t.Fatalf("resource: %+v %v", res, err)
 	}
+	for _, tc := range []struct {
+		name, key, value string
+		fail             bool
+	}{{"search_help", "query", "", true}, {"read_help_topic", "topic", "", true}, {"search_help", "query", "Csoportok", false}} {
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: map[string]any{tc.key: tc.value}})
+		if err != nil || result.IsError != tc.fail {
+			t.Fatalf("%s %q: %v %v", tc.name, tc.value, result, err)
+		}
+		if !tc.fail {
+			raw, err := json.Marshal(result.StructuredContent)
+			if err != nil || !strings.Contains(string(raw), "Keep permissions") || strings.Contains(string(raw), "Global discovery") {
+				t.Fatal("incorrect search result")
+			}
+		}
+	}
+	revision.Store(0)
+	if _, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "test://help/en"}); err == nil {
+		t.Fatal("served stale revision")
+	}
 	_, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "createEvents", Arguments: map[string]any{}})
 	if err == nil {
 		t.Fatal("private operation exposed")
@@ -127,7 +146,7 @@ func TestMCPHTTPDiscoveryCallResourceAndNoPrivateTools(t *testing.T) {
 	}
 }
 func TestMissingRevisionAndHTTPErrorDoNotFallback(t *testing.T) {
-	for _, body := range []string{`{"activeRevision":null}`, `{"activeRevision":{"id":"x","version":1,"active":false,"lang":"en"}}`, `not json`} {
+	for _, body := range []string{`{"activeRevision":null}`, `{"activeRevision":{"id":"x","version":1,"active":false,"lang":"en"}}`, `{"activeRevision":{"id":"x","version":1,"active":true,"lang":"hu"}}`, `{"activeRevision":{"id":"","version":1,"active":true,"lang":"en"}}`, `not json`} {
 		t.Run(body, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) }))
 			defer upstream.Close()

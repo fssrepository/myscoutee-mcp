@@ -120,7 +120,7 @@
   {
     "name": "inviteGroupParticipants",
     "method": "POST",
-    "path": "/inviteGroupParticipants",
+    "path": "/groups/{groupId}/invites",
     "description": "Configured test operation",
     "schema": {
       "type": "object",
@@ -150,7 +150,12 @@
       ],
       "additionalProperties": false
     },
-    "parameters": [],
+    "parameters": [
+      {
+        "name": "groupId",
+        "in": "path"
+      }
+    ],
     "authorizedGroupArgument": "groupId"
   },
   {

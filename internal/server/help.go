@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/fssrepository/myscoutee-mcp/internal/api"
@@ -68,7 +69,7 @@ func ReadHelp(ctx context.Context, client *api.Client, lang, topic, query string
 		if topic != "" && topic != s.ID {
 			continue
 		}
-		text := plainText(s.HTML)
+		text := plainText(strings.NewReader(s.HTML))
 		if q != "" && !strings.Contains(strings.ToLower(s.Title+" "+s.Blurb+" "+text), q) {
 			continue
 		}
@@ -83,8 +84,8 @@ func ReadHelp(ctx context.Context, client *api.Client, lang, topic, query string
 	}
 	return out, nil
 }
-func plainText(content string) string {
-	node, err := html.Parse(strings.NewReader(content))
+func plainText(content io.Reader) string {
+	node, err := html.Parse(content)
 	if err != nil {
 		return ""
 	}

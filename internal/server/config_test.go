@@ -85,6 +85,7 @@ func TestConfigRejectsMissingMalformedAndAmbiguousInputs(t *testing.T) {
 		{"missing catalog", "", `null`},
 		{"trailing JSON", "", `[] {}`},
 		{"reserved tool", "", `[{"name":"search_help"}]`},
+		{"invalid operation name", "", `[{"name":"7invalid","method":"GET"}]`},
 		{"invalid method", "", `[{"name":"test","method":"CONNECT"}]`},
 		{"external path", "", `[{"name":"test","method":"GET","path":"https://other.example","schema":{"type":"object"}}]`},
 		{"unknown contract field", "", `[{"name":"test","extra":true}]`},
@@ -109,5 +110,69 @@ func TestConfigRejectsMissingMalformedAndAmbiguousInputs(t *testing.T) {
 				t.Fatal("invalid configuration was accepted")
 			}
 		})
+	}
+}
+func TestConfigRequiresCompleteIdentityAndLocalContracts(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, v any) {
+		t.Helper()
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(dir, name+".json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject := func(reason string) {
+		t.Helper()
+		if _, err := LoadConfig(dir); err == nil || !strings.Contains(err.Error(), reason) {
+			t.Fatalf("expected %q got %v", reason, err)
+		}
+	}
+	reject("product.json")
+	c := testConfig(t)
+	write("product", c)
+	reject("contract.json")
+	write("contract", []api.Operation{})
+	for _, field := range []*string{&c.Name, &c.Title, &c.Version, &c.Instructions, &c.AuthorizationScope} {
+		keep := *field
+		*field = ""
+		write("product", c)
+		reject("requires name")
+		*field = keep
+	}
+	for _, prefix := range []string{"%", "relative/", "test://help/?lang=/", "test://help/#section/", "test://help"} {
+		changed := c
+		changed.HelpResourcePrefix = prefix
+		write("product", changed)
+		reject("helpResourcePrefix")
+	}
+	write("product", c)
+	op := api.Operation{Name: "groups", Method: "GET", Path: "/groups", Schema: map[string]any{"type": "object"}}
+	write("contract", []api.Operation{op, op})
+	reject("duplicate")
+	for _, path := range []string{"%", "relative", "//host/api", "/api?x=1", "/api#frag"} {
+		invalid := op
+		invalid.Path = path
+		write("contract", []api.Operation{invalid})
+		reject("relative API path")
+	}
+	op.Schema["type"] = "string"
+	write("contract", []api.Operation{op})
+	reject("object input schema")
+	op.Schema["type"] = "object"
+	op.AuthorizedGroupArgument = "groupId"
+	write("contract", []api.Operation{op})
+	reject("missing authorizedGroupArgument")
+	op.Schema["properties"] = map[string]any{"other": map[string]any{}}
+	write("contract", []api.Operation{op})
+	reject("missing authorizedGroupArgument")
+	if err := os.WriteFile(filepath.Join(dir, "contract.json"), make([]byte, 2<<20+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject("bounded")
+	if err := readConfig(dir, &c); err == nil || !strings.Contains(err.Error(), "bounded") {
+		t.Fatal("directory read", err)
 	}
 }
