@@ -15,12 +15,27 @@ import (
 
 func testClient(t *testing.T, h http.HandlerFunc) *Client {
 	t.Helper()
-	srv := httptest.NewServer(h)
-	t.Cleanup(srv.Close)
-	c, err := NewClient(srv.URL+"/api/", "alice", "desktop")
+	return clientWithHandler(t, "alice", "desktop", h)
+}
+
+func clientWithHandler(t *testing.T, token, identity string, h http.HandlerFunc) *Client {
+	t.Helper()
+	c, err := NewClient("https://api.example/api/", token, identity)
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.HTTP.Transport = responseTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		r = r.Clone(r.Context())
+		if r.Body == nil {
+			r.Body = http.NoBody
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})
 	return c
 }
 

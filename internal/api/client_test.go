@@ -4,13 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
 func TestClientKeepsIdentityAndAPIPathAndNeverAddsGroupHeaders(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := clientWithHandler(t, "secret", "client", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/integrations/v1/events/test-event" || r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("X-MyScoutee-Client-Id") != "client" {
 			t.Errorf("wrong path or identity")
 		}
@@ -20,29 +19,26 @@ func TestClientKeepsIdentityAndAPIPathAndNeverAddsGroupHeaders(t *testing.T) {
 			}
 		}
 		fmt.Fprint(w, `{"id":"test-event"}`)
-	}))
-	defer upstream.Close()
-	c, err := NewClient(upstream.URL+"/api", "secret", "client")
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	op := testOperation()
-	if _, err = c.Call(context.Background(), op, map[string]any{"externalId": "test-event"}); err != nil {
+	if _, err := c.Call(context.Background(), op, map[string]any{"externalId": "test-event"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"..", "/other", "a\\b"} {
-		if _, err = c.Call(context.Background(), op, map[string]any{"externalId": id}); err == nil {
+		if _, err := c.Call(context.Background(), op, map[string]any{"externalId": id}); err == nil {
 			t.Fatal("unsafe path accepted")
 		}
 	}
 }
 func TestRedirectsAndErrorsDoNotExposeCredentials(t *testing.T) {
 	hit := false
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
-	defer target.Close()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, 302) }))
-	defer upstream.Close()
-	c, _ := NewClient(upstream.URL, "secret", "client")
+	c := clientWithHandler(t, "secret", "client", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host == "target.example" {
+			hit = true
+			return
+		}
+		http.Redirect(w, r, "https://target.example", http.StatusFound)
+	})
 	_, err := c.Call(context.Background(), testOperation(), map[string]any{"externalId": "event"})
 	if err == nil || hit || strings.Contains(err.Error(), "secret") {
 		t.Fatal("unsafe redirect/error")

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,7 +19,7 @@ func fixture(t *testing.T) (*api.Client, *atomic.Int32) {
 	t.Helper()
 	version := &atomic.Int32{}
 	version.Store(2)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "", "", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/help/active" {
 			http.NotFound(w, r)
 			return
@@ -30,12 +29,7 @@ func fixture(t *testing.T) (*api.Client, *atomic.Int32) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"activeRevision":{"id":"help-%d","version":%d,"lang":%q,"active":true,"title":"Help","sections":[{"id":"groups","title":"Csoportok / Groups","blurb":"Profiles","contentHtml":"<p>Use the selector.</p><ul><li>Keep permissions.</li></ul><script>SECRET</script>"},{"id":"assets","title":"Assets","blurb":"Base profile","contentHtml":"<p>Global discovery.</p>"}]},"auditTrail":[{"private":"must not appear"}]}`, version.Load(), version.Load(), r.URL.Query().Get("lang"))
-	}))
-	t.Cleanup(upstream.Close)
-	client, err := api.NewClient(upstream.URL, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	return client, version
 }
 func TestHelpUsesActiveRevisionAndSanitizedStructuredSections(t *testing.T) {
@@ -66,21 +60,34 @@ func TestHelpUsesActiveRevisionAndSanitizedStructuredSections(t *testing.T) {
 		}
 	}
 }
-func TestMCPHTTPDiscoveryCallResourceAndNoPrivateTools(t *testing.T) {
+func TestDiscoveryCallResourceAndNoPrivateTools(t *testing.T) {
 	client, revision := fixture(t)
-	handler, err := PublicHandler(client, testConfig(t))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	a, b := mcp.NewInMemoryTransports()
+	server, err := New(client, false, testConfig(t)).Connect(ctx, a, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	remote := httptest.NewServer(handler)
-	defer remote.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: remote.URL + "/mcp"}, nil)
+	defer server.Close()
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, b, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer session.Close()
+	checkPublicSession(t, ctx, session, revision)
+}
+
+func TestPublicHandlerRejectsSharedIdentity(t *testing.T) {
+	client, _ := fixture(t)
+	client.Token = "private"
+	if _, err := PublicHandler(client, testConfig(t)); err == nil {
+		t.Fatal("HTTP must reject shared API identity")
+	}
+}
+
+func checkPublicSession(t *testing.T, ctx context.Context, session *mcp.ClientSession, revision *atomic.Int32) {
+	t.Helper()
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil || len(tools.Tools) != 3 {
 		t.Fatalf("public tools: %+v %v", tools, err)
@@ -140,17 +147,11 @@ func TestMCPHTTPDiscoveryCallResourceAndNoPrivateTools(t *testing.T) {
 	if err == nil {
 		t.Fatal("private operation exposed")
 	}
-	client.Token = "private"
-	if _, err = PublicHandler(client, testConfig(t)); err == nil {
-		t.Fatal("HTTP must reject shared API identity")
-	}
 }
 func TestMissingRevisionAndHTTPErrorDoNotFallback(t *testing.T) {
 	for _, body := range []string{`{"activeRevision":null}`, `{"activeRevision":{"id":"x","version":1,"active":false,"lang":"en"}}`, `{"activeRevision":{"id":"x","version":1,"active":true,"lang":"hu"}}`, `{"activeRevision":{"id":"","version":1,"active":true,"lang":"en"}}`, `not json`} {
 		t.Run(body, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) }))
-			defer upstream.Close()
-			client, _ := api.NewClient(upstream.URL, "", "")
+			client := mockAPI(t, "", "", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
 			if _, err := ReadHelp(context.Background(), client, "en", "", "", true); err == nil {
 				t.Fatal("invalid revision accepted")
 			}
@@ -159,16 +160,14 @@ func TestMissingRevisionAndHTTPErrorDoNotFallback(t *testing.T) {
 }
 func TestPrivateToolsValidateConfiguredSchemasBeforeSending(t *testing.T) {
 	var calls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "token", "client", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/integrations/v1/connect" {
 			writeCapabilities(w)
 			return
 		}
 		calls.Add(1)
 		fmt.Fprint(w, `{"items":[]}`)
-	}))
-	defer upstream.Close()
-	client, _ := api.NewClient(upstream.URL, "token", "client")
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	a, b := mcp.NewInMemoryTransports()
@@ -220,7 +219,7 @@ func TestPrivateToolsRespectAPIDenialsAndCannotOverrideIdentity(t *testing.T) {
 	var calls atomic.Int32
 	var status atomic.Int32
 	status.Store(http.StatusForbidden)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "configured-key", "configured-client", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer configured-key" || r.Header.Get("X-MyScoutee-Client-Id") != "configured-client" {
 			t.Error("configured API identity was changed")
 		}
@@ -231,12 +230,7 @@ func TestPrivateToolsRespectAPIDenialsAndCannotOverrideIdentity(t *testing.T) {
 		calls.Add(1)
 		w.WriteHeader(int(status.Load()))
 		fmt.Fprint(w, `{"private":"sensitive backend detail"}`)
-	}))
-	defer upstream.Close()
-	client, err := api.NewClient(upstream.URL, "configured-key", "configured-client")
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	a, b := mcp.NewInMemoryTransports()
@@ -286,7 +280,7 @@ func writeCapabilities(w http.ResponseWriter) {
 func TestDiscoveryUsesLiveAPICapabilitiesAndFailsClosed(t *testing.T) {
 	var phase atomic.Int32
 	var writes atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "token", "client", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/integrations/v1/connect" {
 			writes.Add(1)
 			t.Error("discovery or forbidden call probed an operation")
@@ -304,9 +298,7 @@ func TestDiscoveryUsesLiveAPICapabilitiesAndFailsClosed(t *testing.T) {
 		case 3:
 			fmt.Fprint(w, `{"connected":true,"maxBatchSize":1000}`)
 		}
-	}))
-	defer upstream.Close()
-	client, _ := api.NewClient(upstream.URL, "token", "client")
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	a, b := mcp.NewInMemoryTransports()
@@ -369,11 +361,11 @@ func TestDiscoveryUsesLiveAPICapabilitiesAndFailsClosed(t *testing.T) {
 
 // A single shared HTTP process serves independent OAuth identities. Discovery
 // and mutations both traverse the same backend permission boundary each time.
-func TestRemoteOAuthIsolationRevocationAndAnonymousHelp(t *testing.T) {
+func TestOAuthIsolationRevocationAndAnonymousHelp(t *testing.T) {
 	var revoked atomic.Bool
 	var handshakes atomic.Int32
 	tokenA, tokenB := "mca_"+strings.Repeat("a", 43), "mca_"+strings.Repeat("b", 43)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	apiClient := mockAPI(t, "", "", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/help/active" {
 			if r.Header.Get("Authorization") != "" {
 				t.Error("help received credential")
@@ -402,25 +394,22 @@ func TestRemoteOAuthIsolationRevocationAndAnonymousHelp(t *testing.T) {
 			t.Error("unauthorized mutation reached backend")
 		}
 		fmt.Fprint(w, `{"id":"alice-event"}`)
-	}))
-	defer upstream.Close()
-	apiClient, _ := api.NewClient(upstream.URL, "", "")
+	})
 	apiClient.PublicBase = "https://myscoutee.example/api"
 	handler, err := PublicHandler(apiClient, testConfig(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	remote := httptest.NewServer(handler)
-	defer remote.Close()
+	base, remote := "https://mcp.example", &http.Client{Transport: handlerTransport{handler}}
 	call := func(token, method, args string) (int, string, http.Header) {
-		req, _ := http.NewRequest("POST", remote.URL+"/mcp/private", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+args+`}`))
+		req, _ := http.NewRequest("POST", base+"/mcp/private", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+args+`}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		req.Header.Set("MCP-Protocol-Version", "2025-11-25")
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		res, e := http.DefaultClient.Do(req)
+		res, e := remote.Do(req)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -480,7 +469,7 @@ func TestCampaignCreationIsDiscoverableOnlyForWorkAndUsesItsConnection(t *testin
 	for _, work := range []bool{false, true} {
 		t.Run(fmt.Sprint(work), func(t *testing.T) {
 			var calls atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			client := mockAPI(t, "profile-key", "client", func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer profile-key" {
 					t.Error("profile key was not preserved")
 				}
@@ -504,9 +493,7 @@ func TestCampaignCreationIsDiscoverableOnlyForWorkAndUsesItsConnection(t *testin
 				}
 				calls.Add(1)
 				fmt.Fprint(w, `{"items":[]}`)
-			}))
-			defer upstream.Close()
-			client, _ := api.NewClient(upstream.URL, "profile-key", "client")
+			})
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			a, b := mcp.NewInMemoryTransports()

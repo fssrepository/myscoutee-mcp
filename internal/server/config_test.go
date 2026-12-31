@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,14 +24,12 @@ func testConfig(t testing.TB) Config {
 }
 
 func TestConfiguredProductsKeepIdentityAndCatalogsIndependent(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "token", "client", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/integrations/v1/connect" {
 			t.Error("discovery probed a data operation")
 		}
 		fmt.Fprint(w, `{"connected":true,"profileId":"owner","operations":["alpha","beta"],"inviteGroups":[]}`)
-	}))
-	defer upstream.Close()
-	client, _ := api.NewClient(upstream.URL, "token", "client")
+	})
 	for _, name := range []string{"alpha", "beta", "alpha"} {
 		config := testConfig(t)
 		config.Name, config.Title, config.Instructions = name, name, name+" instructions"

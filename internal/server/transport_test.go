@@ -30,14 +30,12 @@ func TestEventDiscoveryRequiresCapabilities(t *testing.T) {
 	}
 }
 func TestEventCatalogPaginationAndBackendFailure(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "", "", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/integrations/v1/mcp/events" {
 			t.Error("wrong catalog request")
 		}
 		fmt.Fprint(w, `{"result":{"events":[]}}`)
-	}))
-	defer upstream.Close()
-	client, _ := api.NewClient(upstream.URL, "", "")
+	})
 	list := handleEvent(client, "list")
 	for _, params := range []*eventParams{nil, {Cursor: new(string)}} {
 		if result, err := list(t.Context(), nil, params); err != nil || string(result.payload) != `{"events":[]}` {
@@ -48,7 +46,7 @@ func TestEventCatalogPaginationAndBackendFailure(t *testing.T) {
 	if _, err := list(t.Context(), nil, &eventParams{Cursor: &cursor}); err == nil || !strings.Contains(err.Error(), "no additional pages") {
 		t.Fatal("unexpected cursor", err)
 	}
-	upstream.Close()
+	client.HTTP.Transport = handlerTransport{}
 	if _, err := list(t.Context(), nil, nil); err == nil || !strings.Contains(err.Error(), "unavailable") {
 		t.Fatal("catalog outage", err)
 	}
@@ -61,8 +59,7 @@ func TestPublicHandlerRejectsInvalidMetadataAndProtectsPrivateErrors(t *testing.
 		}
 	}
 	for _, status := range []int{401, 403, 503, 200} {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status); fmt.Fprint(w, "private details") }))
-		client, _ := api.NewClient(upstream.URL, "", "")
+		client := mockAPI(t, "", "", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status); fmt.Fprint(w, "private details") })
 		handler, err := PublicHandler(client, config)
 		if err != nil {
 			t.Fatal(err)
@@ -71,7 +68,6 @@ func TestPublicHandlerRejectsInvalidMetadataAndProtectsPrivateErrors(t *testing.
 		r := httptest.NewRequest("POST", "/mcp/private", nil)
 		r.Header.Set("Authorization", "Bearer mca_"+strings.Repeat("a", 43))
 		handler.ServeHTTP(w, r)
-		upstream.Close()
 		challenge := status == 401 || status == 403
 		if challenge && w.Code != 401 || !challenge && w.Code != 503 || challenge != (w.Header().Get("WWW-Authenticate") != "") || strings.Contains(w.Body.String(), "private details") {
 			t.Fatalf("status %d got %d", status, w.Code)
@@ -86,7 +82,7 @@ func TestPublicHandlerRejectsInvalidMetadataAndProtectsPrivateErrors(t *testing.
 	}
 }
 func TestApprovedGroupInviteReachesConfiguredOperation(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "token", "client", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/integrations/v1/connect":
 			fmt.Fprint(w, `{"connected":true,"profileId":"owner","accessMode":"full","operations":["inviteGroupParticipants"],"inviteGroups":[{"id":"g1","name":"First"},{"id":"g2","name":"Second"}]}`)
@@ -102,9 +98,7 @@ func TestApprovedGroupInviteReachesConfiguredOperation(t *testing.T) {
 			t.Error(r.URL.Path)
 			w.WriteHeader(404)
 		}
-	}))
-	defer upstream.Close()
-	client, _ := api.NewClient(upstream.URL, "token", "client")
+	})
 	ctx := t.Context()
 	a, b := mcp.NewInMemoryTransports()
 	ss, err := New(client, true, testConfig(t)).Connect(ctx, a, nil)
@@ -156,4 +150,29 @@ func TestEventRegistrationRejectsReservedMethods(t *testing.T) {
 		}
 	}()
 	registerEventMethod(s, "tools/list", handleEvent(nil, "list"))
+}
+
+// Route the real API client through a controlled handler without opening a socket.
+type handlerTransport struct{ handler http.Handler }
+
+func (h handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	if h.handler == nil {
+		return nil, fmt.Errorf("upstream unavailable")
+	}
+	recorder := httptest.NewRecorder()
+	h.handler.ServeHTTP(recorder, req)
+	return recorder.Result(), nil
+}
+
+func mockAPI(t *testing.T, token, clientID string, handler http.HandlerFunc) *api.Client {
+	t.Helper()
+	client, err := api.NewClient("https://api.example", token, clientID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.HTTP.Transport = handlerTransport{handler}
+	return client
 }

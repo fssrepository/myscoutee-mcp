@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/fssrepository/myscoutee-mcp/internal/api"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +14,7 @@ import (
 func TestEventsUseMCP2DiscoveryAndKeepOAuthUsersIsolated(t *testing.T) {
 	tokenA, tokenB := "mca_"+strings.Repeat("a", 43), "mca_"+strings.Repeat("b", 43)
 	var revoked atomic.Bool
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := mockAPI(t, "", "", func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if token != tokenA && token != tokenB || token == tokenA && revoked.Load() {
 			w.WriteHeader(401)
@@ -54,9 +53,7 @@ func TestEventsUseMCP2DiscoveryAndKeepOAuthUsersIsolated(t *testing.T) {
 			t.Errorf("unexpected route %s", r.URL.Path)
 			w.WriteHeader(404)
 		}
-	}))
-	defer upstream.Close()
-	client, _ := api.NewClient(upstream.URL, "", "")
+	})
 	client.PublicBase = "https://app.example/api"
 	handler, err := PublicHandler(client, testConfig(t))
 	if err != nil {
